@@ -411,7 +411,7 @@ window.addEventListener('fb-ready', () => window.__start());
    Sube APP_VERSION en cada despliegue.
    ═══════════════════════════════════════════════════════════════ */
 
-const APP_VERSION = 16;
+const APP_VERSION = 18;
 const ADMIN = "David";                 // único que confirma
 const PIN_ADMIN = "1899";              // clave del tesorero
 const CUOTA = 20;                      // € al mes
@@ -665,6 +665,11 @@ function logout(){
 const esDe = o => (o && o.temp ? o.temp : TEMP_BASE) === TEMP;   // ¿es de la temporada que miro?
 const pagoId = (name,mes) => `${sufijo(TEMP)}${slug(name)}_${mes}`;
 const lotId  = name => `${sufijo(TEMP)}${slug(name)}`;
+/* Una lotería está pagada si la marcaste cobrada. Se acepta también
+   "confirmado", que es como lo guardaban las primeras versiones. */
+const lotPagada = l => !!l && l.modo==='paga' && (l.estado==='cobrado' || l.estado==='confirmado');
+const lotDebe   = l => !!l && l.modo==='paga' && !lotPagada(l);
+const lotDe     = name => loteria.find(l=>l.id===lotId(name)) || null;
 const getPago = (name,mes) => pagos.find(p=>p.id===pagoId(name,mes)) || null;
 const pagosTemp = () => pagos.filter(esDe);
 const extrasTemp = () => extras.filter(esDe);
@@ -683,8 +688,7 @@ function resumen(name){
   const nMeses = MESES.length - desdeIdx(name);
   const totalSuyo = nMeses * CUOTA;
   const deuda = deudas.filter(d=>d.name===name && !d.saldado).reduce((s,d)=>s+(Number(d.importe)||0),0);
-  const lot = loteria.find(l=>l.id===lotId(name)) || null;
-  const lotDeuda = (lot && lot.modo==="paga" && lot.estado!=="cobrado") ? LOTERIA : 0;
+  const lotDeuda = lotDebe(lotDe(name)) ? LOTERIA : 0;
   const ex = extrasPendientes(name);
   return {
     ok, dec, late, nMeses, totalSuyo,
@@ -710,7 +714,7 @@ function extrasPendientes(name){
 }
 function recaudado(){
   const cuotas = pagosTemp().filter(p=>p.estado==="confirmado").length * CUOTA;
-  const lot = loteriaTemp().filter(l=>l.modo==="paga" && l.estado==="cobrado").length * LOTERIA;
+  const lot = loteriaTemp().filter(lotPagada).length * LOTERIA;
   let ex=0; extrasTemp().forEach(e=>{ Object.values(e.pagos||{}).forEach(v=>{ if(v==="confirmado") ex += Number(e.importe)||0; }); });
   return {cuotas, lot, ex, total: cuotas+lot+ex};
 }
@@ -1213,6 +1217,18 @@ function renderMorosos(){
   /* ── Deuda de temporadas anteriores, lo primero ── */
   const dAct = deudas.filter(d=>!d.saldado).sort((a,b)=>b.importe-a.importe);
   const totalViejo = dAct.reduce((s,d)=>s+(Number(d.importe)||0),0);
+  /* ── Lotería de Navidad ── */
+  const lotDeben = SOCIOS.filter(n=>lotDebe(lotDe(n)));
+  h += `<span class="lbl">Lotería de Navidad${lotDeben.length?` · ${eur(lotDeben.length*LOTERIA)}`:''}</span>`;
+  if(!lotDeben.length) h += `<div class="empty">Nadie debe la lotería.</div>`;
+  else h += `<div class="card">` + lotDeben.map(n=>`
+    <div class="li">
+      ${av(n, n===ME?'on':'')}
+      <div class="li-main"><div class="li-name">${esc(n)}</div><div class="li-sub">No la vende</div></div>
+      <div class="mid" style="color:var(--red);font-size:20px">${eur(LOTERIA)}</div>
+      ${isAdmin()?`<button class="btn-xs" onclick="cobrarLot('${esc(n)}')">Pagada</button>`:''}
+    </div>`).join('') + `</div>`;
+
   h += `<span class="lbl">Temporadas anteriores${totalViejo?` · ${eur(totalViejo)}`:''}</span>`;
   if(isAdmin()) h += `<button class="btn-g" style="width:100%;margin-bottom:10px" onclick="openDeuda()">+ Añadir deuda de otra temporada</button>`;
   if(!dAct.length) h += `<div class="empty">Nadie arrastra deuda de años anteriores.</div>`;
@@ -1262,43 +1278,69 @@ function renderMorosos(){
     ? `<div class="card" style="display:flex;flex-wrap:wrap;gap:6px">${alDia.map(n=>`<span class="pill on" style="pointer-events:none">${esc(n)}</span>`).join('')}</div>`
     : `<div class="empty">Ninguno todavía.</div>`;
 
-  h += `<div style="margin-top:26px;padding-top:18px;border-top:1px solid var(--line)">
-    <button class="btn-g" style="width:100%" onclick="abrirAviso()">Generar aviso para WhatsApp</button>
+  if(isAdmin()) h += `<div style="margin-top:26px;padding-top:20px;border-top:1px solid var(--line)">
+    <span class="lbl" style="margin-top:0">Solo para ti</span>
+    <div class="hint">Te arma el resumen completo, desglosado socio a socio, listo para pegar en el grupo.</div>
+    <button class="btn" onclick="abrirAviso()">Preparar mensaje para el grupo</button>
   </div>`;
 
   document.getElementById('body-morosos').innerHTML = h;
 }
 
 function textoAviso(){
-  const list = SOCIOS.map(n=>({n, r:resumen(n)})).filter(x=>x.r.debeTotal>0).sort((a,b)=>b.r.debeTotal-a.r.debeTotal);
+  const n0 = n => Math.round(Number(n)||0);
+  const list = SOCIOS.map(n=>({n, r:resumen(n)})).filter(x=>x.r.debeTotal>0)
+    .sort((a,b)=>b.r.debeTotal-a.r.debeTotal);
   const alDia = SOCIOS.filter(n=>{ const r=resumen(n); return r.debeTotal===0 && r.porConfirmar===0; });
+  const enMarcha = SOCIOS.filter(n=>resumen(n).porConfirmar>0);
+  const fuera = deudas.filter(d=>!d.saldado && !SOCIOS.includes(d.name));
   const i = idxActual();
-  const mesRef = i>0 ? MESES[i-1].n : MESES[0].n;
+  const hasta = i>=0 ? MESES[i].n.toLowerCase() : MESES[0].n.toLowerCase();
+  const hoy = new Date().toLocaleDateString("es-ES",{day:'numeric',month:'long'});
 
   let t = `⚽ FCB FANS CASTELLÓ · Temporada ${TEMP}\n`;
-  t += `Cuota: ${CUOTA} € al mes · ${TOTAL_TEMP} € la temporada\n`;
-  t += `Cerrado hasta ${mesRef.toLowerCase()}.\n\n`;
+  t += `Estado a ${hoy} · cuota ${CUOTA} €/mes (${TOTAL_TEMP} € la temporada)\n`;
+  t += `Contando hasta ${hasta} incluido.\n`;
 
-  if(list.length){
-    t += `🔴 PENDIENTE DE PAGO (${list.length}):\n`;
+  if(list.length || fuera.length){
+    const totalSoc = list.reduce((s,x)=>s+x.r.debeTotal,0);
+    const totalFue = fuera.reduce((s,d)=>s+(Number(d.importe)||0),0);
+    t += `\n━━━━━━━━━━━━━━━━\n`;
+    t += `🔴 PENDIENTE DE COBRAR: ${n0(totalSoc+totalFue)} €\n`;
+    t += `━━━━━━━━━━━━━━━━\n`;
+
     list.forEach(x=>{
-      const d=[];
-      if(x.r.debeMeses>0)  d.push(`${x.r.late} mes${x.r.late>1?'es':''}`);
-      if(x.r.deudaVieja>0) d.push(`${x.r.deudaVieja} € de 25/26`);
-      if(x.r.lotDeuda>0)   d.push(`lotería`);
-      if(x.r.extraDeuda>0) d.push(`extras`);
-      t += `· ${x.n} — ${Math.round(x.r.debeTotal)} €  (${d.join(', ')})\n`;
+      t += `\n▸ ${x.n.toUpperCase()} — ${n0(x.r.debeTotal)} €\n`;
+      if(x.r.debeMeses>0){
+        const ms = MESES.filter((m,k)=>estadoMes(x.n,k)==='late').map(m=>m.l);
+        t += `   · Cuotas ${TEMP}: ${ms.join(', ')} → ${n0(x.r.debeMeses)} €\n`;
+      }
+      if(x.r.deudaVieja>0){
+        deudas.filter(d=>d.name===x.n && !d.saldado).forEach(d=>{
+          t += `   · ${d.concepto||'Temporada anterior'}: ${n0(d.importe)} €\n`;
+        });
+      }
+      if(x.r.lotDeuda>0)   t += `   · Lotería de Navidad: ${n0(x.r.lotDeuda)} €\n`;
+      if(x.r.extraDeuda>0){
+        x.r.extraList.forEach(({e,st})=>{ if(st!=='declarado') t += `   · ${e.titulo}: ${n0(e.importe)} €\n`; });
+      }
     });
-    t += `\nTotal pendiente: ${Math.round(list.reduce((s,x)=>s+x.r.debeTotal,0))} €\n\n`;
+
+    if(fuera.length){
+      t += `\n— Ya no son socios —\n`;
+      fuera.forEach(d=>{ t += `▸ ${d.name.toUpperCase()} — ${n0(d.importe)} €  (${d.concepto||'temporada anterior'})\n`; });
+    }
   } else {
-    t += `✅ Todo el mundo al día. Gràcies!\n\n`;
+    t += `\n✅ No debe nadie nada. Gràcies a tots!\n`;
   }
 
-  if(alDia.length) t += `✅ Al día: ${alDia.join(', ')}\n\n`;
+  if(enMarcha.length) t += `\n⏳ Pendiente de que lo confirme yo: ${enMarcha.join(', ')}\n`;
+  if(alDia.length)    t += `\n✅ AL DÍA (${alDia.length}): ${alDia.join(', ')}\n`;
 
+  t += `\n━━━━━━━━━━━━━━━━\n`;
   t += `Nº de cuenta:\n${IBAN}\n`;
   t += `Concepto: NOMBRE + MES\n\n`;
-  t += `Cada uno como le vaya mejor: mensual, medio año o toda la temporada. Pero pagar, se ha de pagar.`;
+  t += `Cada uno como le vaya mejor: mensual, medio año o toda la temporada. Pero pagar, se ha de pagar 😉`;
   return t;
 }
 function abrirAviso(){
@@ -1330,7 +1372,7 @@ function renderExtras(){
   h += `<span class="lbl">Lotería de Navidad</span>`;
   h += `<div class="note note-m">O <b style="color:var(--text)">la vendes</b>, o <b style="color:var(--text)">pones ${eur(LOTERIA)}</b>. Lo mismo si prefieres no cogerla. Si no la vendes, esos ${eur(LOTERIA)} te salen como deuda en Morosos hasta que ${ADMIN} los cobre.</div>`;
 
-  const miLot = loteria.find(l=>l.id===lotId(ME)) || null;
+  const miLot = lotDe(ME);
   h += `<div class="card" style="border-color:var(--accent)">
     <div style="font-size:9px;letter-spacing:3px;text-transform:uppercase;color:var(--faint);font-weight:700;margin-bottom:10px">Lo mío</div>
     <div class="pills">
@@ -1339,25 +1381,47 @@ function renderExtras(){
     </div>
     <div class="sub">${
       !miLot ? 'Todavía no has elegido.'
-      : miLot.modo==='vende' ? 'Marcado como vendida. No debes nada por la lotería.'
-      : miLot.estado==='cobrado' ? `Ya pagaste los ${eur(LOTERIA)}.`
+      : miLot.modo==='vende' ? 'Marcada como vendida. No debes nada por la lotería.'
+      : lotPagada(miLot) ? `Ya pagaste los ${eur(LOTERIA)}.`
       : `Debes ${eur(LOTERIA)}. Aparece en tu deuda hasta que ${ADMIN} los cobre.`
     }</div>
   </div>`;
 
-  const sinDecidir = SOCIOS.filter(n=>!loteria.find(x=>x.id===lotId(n)));
+  const sinDecidir = SOCIOS.filter(n=>!lotDe(n));
+  const debenLot = SOCIOS.filter(n=>lotDebe(lotDe(n)));
+  const pagadasLot = SOCIOS.filter(n=>lotPagada(lotDe(n)));
+  const vendenLot = SOCIOS.filter(n=>{ const l=lotDe(n); return l && l.modo==='vende'; });
+
+  h += `<div class="card card-dark" style="display:flex;gap:10px;text-align:center">
+    <div style="flex:1"><div class="mid" style="color:var(--accent)">${vendenLot.length}</div><div style="font-size:10px;color:var(--faint);letter-spacing:1px;text-transform:uppercase;margin-top:3px">Venden</div></div>
+    <div style="flex:1"><div class="mid" style="color:var(--red)">${debenLot.length}</div><div style="font-size:10px;color:var(--faint);letter-spacing:1px;text-transform:uppercase;margin-top:3px">Deben ${LOTERIA} €</div></div>
+    <div style="flex:1"><div class="mid" style="color:#fff">${pagadasLot.length}</div><div style="font-size:10px;color:var(--faint);letter-spacing:1px;text-transform:uppercase;margin-top:3px">Pagadas</div></div>
+  </div>`;
+
+  if(isAdmin() && sinDecidir.length){
+    h += `<button class="btn-g" style="width:100%;margin-bottom:10px" onclick="restoNoVende()">Marcar a los ${sinDecidir.length} que faltan como que NO venden</button>`;
+  }
+
   h += `<div class="card">` + SOCIOS.map(n=>{
-    const l = loteria.find(x=>x.id===lotId(n));
+    const l = lotDe(n);
     const st = !l ? tag('Sin decidir','t-mut')
       : l.modo==='vende' ? tag('La vende','t-ok')
-      : l.estado==='cobrado' ? tag('Pagada','t-ok') : tag('Debe '+eur(LOTERIA),'t-late');
-    const debe = l && l.modo==='paga' && l.estado!=='cobrado';
-    return `<div class="li">
-      ${av(n, n===ME?'on':'')}
-      <div class="li-main"><div class="li-name">${esc(n)}${n===ME?' <span style="color:var(--faint);font-size:10px">(tú)</span>':''}</div></div>
-      ${st}
-      ${isAdmin()&&debe?`<button class="btn-xs" onclick="cobrarLot('${esc(n)}')">Cobrada</button>`:''}
-      ${isAdmin()&&l&&l.estado==='cobrado'?`<button class="btn-xs ghost" onclick="cobrarLot('${esc(n)}')">↺</button>`:''}
+      : lotPagada(l) ? tag('Pagada ✓','t-ok') : tag('Debe '+eur(LOTERIA),'t-late');
+    let acc = '';
+    if(isAdmin()){
+      acc = `<div class="row-btns" style="margin-top:9px">
+        <button class="btn-xs ${l&&l.modo==='vende'?'':'ghost'}" style="flex:1" onclick="setLot('${esc(n)}','vende')">Vende</button>
+        <button class="btn-xs ${lotDebe(l)?'':'ghost'}" style="flex:1" onclick="setLot('${esc(n)}','paga')">No vende</button>
+        <button class="btn-xs ${lotPagada(l)?'':'ghost'}" style="flex:1" onclick="cobrarLot('${esc(n)}')">Pagada</button>
+      </div>`;
+    }
+    return `<div style="padding:12px 0;border-bottom:1px solid var(--line)">
+      <div style="display:flex;align-items:center;gap:12px">
+        ${av(n, n===ME?'on':'')}
+        <div class="li-main"><div class="li-name">${esc(n)}${n===ME?' <span style="color:var(--faint);font-size:10px">(tú)</span>':''}</div></div>
+        ${st}
+      </div>
+      ${acc}
     </div>`;
   }).join('') + `</div>`;
   if(sinDecidir.length) h += `<div class="hint">Faltan por decidir: ${sinDecidir.map(esc).join(', ')}.</div>`;
@@ -1406,14 +1470,22 @@ function renderExtras(){
    en Morosos hasta que tú marques que los has cobrado. */
 function setLot(name, modo){
   if(name!==ME && !isAdmin()) return;
-  const prev = loteria.find(l=>l.id===lotId(name));
-  const estado = (modo==='paga' && prev && prev.estado==='cobrado') ? 'cobrado' : 'pendiente';
+  const prev = lotDe(name);
+  const estado = (modo==='paga' && lotPagada(prev)) ? 'cobrado' : 'pendiente';
   fbSet('loteria', {id:lotId(name), temp:TEMP, name, modo, estado, at:nowISO(), by:ME});
+}
+/* Deja como "no vende" a todos los que aún no han dicho nada. */
+function restoNoVende(){
+  if(!isAdmin()) return;
+  const faltan = SOCIOS.filter(n=>!lotDe(n));
+  if(!faltan.length) return;
+  if(!confirm(`¿Marcar como que NO venden la lotería a ${faltan.length} socios?\n\n${faltan.join(', ')}\n\nCada uno pasará a deber ${LOTERIA} €.`)) return;
+  faltan.forEach(n=>fbSet('loteria', {id:lotId(n), temp:TEMP, name:n, modo:'paga', estado:'pendiente', at:nowISO(), by:ME}));
 }
 function cobrarLot(name){
   if(!isAdmin()) return;
-  const l = loteria.find(x=>x.id===lotId(name));
-  const ya = l && l.estado==='cobrado';
+  const l = lotDe(name);
+  const ya = lotPagada(l);
   if(!ya && !confirm(`¿Has cobrado los ${LOTERIA} € de la lotería de ${name}?`)) return;
   fbSet('loteria', {id:lotId(name), temp:TEMP, name, modo:'paga', estado: ya?'pendiente':'cobrado', at:nowISO(), by:ME});
 }
